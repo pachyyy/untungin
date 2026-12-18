@@ -114,6 +114,7 @@ export async function getProdukListView() {
         id: r.id,
         qty: r.qty,
         hargaBeli: r.hargaBeli,
+        tanggal: toDateOnlyJakarta(r.tanggal),
         tanggalLabel: formatTanggal(r.tanggal),
       })),
     })),
