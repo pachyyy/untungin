@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState, useTransition } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { ChevronLeft, Plus } from "lucide-react";
+import { ChevronLeft, Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Input, Label } from "@/components/ui/Input";
 import { Combobox } from "@/components/ui/Combobox";
@@ -21,12 +21,13 @@ import { formatRupiah } from "@/lib/format";
 import { todayJakarta } from "@/lib/date";
 import { cn } from "@/lib/utils";
 import { createProduk, updateProduk, deleteProduk } from "@/lib/actions/produk";
-import { restockProduk } from "@/lib/actions/restock";
+import { restockProduk, updateRestock, deleteRestock } from "@/lib/actions/restock";
 
 type RiwayatRestockRow = {
   id: string;
   qty: number;
   hargaBeli: number;
+  tanggal: string; // yyyy-mm-dd (Jakarta), for the edit form
   tanggalLabel: string;
 };
 type ProdukRow = {
@@ -64,6 +65,10 @@ export function ProdukManager({
   const [formOpen, setFormOpen] = useState(false);
   const [confirmDel, setConfirmDel] = useState<ProdukRow | null>(null);
   const [restocking, setRestocking] = useState<ProdukRow | null>(null);
+  const [editingRestock, setEditingRestock] = useState<{
+    produk: ProdukRow;
+    restock: RiwayatRestockRow;
+  } | null>(null);
   const [query, setQuery] = useState("");
   const [stokFilter, setStokFilter] = useState<"semua" | "menipis">("semua");
 
@@ -237,7 +242,17 @@ export function ProdukManager({
                       <span>
                         +{r.qty} · {formatRupiah(r.hargaBeli)}
                       </span>
-                      <span className="text-xs text-glass-ink-faint">{r.tanggalLabel}</span>
+                      <span className="flex items-center gap-2">
+                        <span className="text-xs text-glass-ink-faint">{r.tanggalLabel}</span>
+                        <button
+                          type="button"
+                          aria-label={`Edit restock ${r.tanggalLabel}`}
+                          onClick={() => setEditingRestock({ produk: selected, restock: r })}
+                          className="rounded-lg p-1.5 text-glass-ink-faint transition-colors hover:bg-panel-strong hover:text-glass-ink"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -280,6 +295,17 @@ export function ProdukManager({
         onDone={() => {
           setConfirmDel(null);
           if (confirmDel?.id === selectedId) clearSelection();
+          router.refresh();
+        }}
+      />
+
+      <EditRestockModal
+        key={editingRestock?.restock.id}
+        target={editingRestock}
+        kasAktif={kasAktif}
+        onClose={() => setEditingRestock(null)}
+        onDone={() => {
+          setEditingRestock(null);
           router.refresh();
         }}
       />
@@ -729,6 +755,229 @@ function RestockModal({
           )}
         </div>
       )}
+    </Modal>
+  );
+}
+
+/**
+ * Edit or delete a restock from the produk's history — fixing a typo, or
+ * undoing it after a refund / return. Both take the batch back out of stok and
+ * HPP (the server reverses the weighted average); Keuangan only moves if the
+ * owner says where the money went, since an old restock isn't linked to the
+ * ledger rows it wrote.
+ */
+function EditRestockModal({
+  target,
+  kasAktif,
+  onClose,
+  onDone,
+}: {
+  target: { produk: ProdukRow; restock: RiwayatRestockRow } | null;
+  kasAktif: boolean;
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [pending, startTransition] = useTransition();
+  const { toast } = useToast();
+  const r = target?.restock;
+  const [tanggal, setTanggal] = useState(r?.tanggal ?? todayJakarta());
+  const [qty, setQty] = useState(String(r?.qty ?? ""));
+  const [hargaBeli, setHargaBeli] = useState(String(r?.hargaBeli ?? ""));
+  const [hapus, setHapus] = useState(false);
+  const [error, setError] = useState<string>();
+  const [sumber, setSumber] = useState<SumberValue>(SUMBER_KOSONG);
+
+  if (!target || !r) return <Modal open={false} onClose={onClose}>{null}</Modal>;
+  const { produk } = target;
+
+  const qtyNum = Math.floor(Number(qty));
+  const hargaBeliNum = Math.floor(Number(hargaBeli));
+  const valid =
+    Number.isFinite(qtyNum) && qtyNum > 0 && Number.isFinite(hargaBeliNum) && hargaBeliNum > 0;
+
+  const totalLama = r.qty * r.hargaBeli;
+  const totalBaru = valid ? qtyNum * hargaBeliNum : totalLama;
+  const selisih = totalLama - totalBaru; // > 0: money comes back
+  const stokSisa = produk.stok - r.qty; // what's left once this batch is taken out
+  const stokCukup = stokSisa >= 0;
+  const hargaModalSisa =
+    stokSisa > 0
+      ? Math.max(0, Math.round((produk.stok * produk.hargaModal - r.qty * r.hargaBeli) / stokSisa))
+      : produk.hargaModal;
+
+  const preview =
+    valid && stokCukup
+      ? {
+          stok: stokSisa + qtyNum,
+          hargaModal: Math.round(
+            (stokSisa * hargaModalSisa + qtyNum * hargaBeliNum) / (stokSisa + qtyNum)
+          ),
+        }
+      : null;
+
+  const totalUang = hapus ? totalLama : Math.abs(selisih);
+  const perluSumber = kasAktif && totalUang > 0 && (hapus || selisih !== 0);
+
+  function submit() {
+    if (!target || !r) return;
+    setError(undefined);
+    if (!hapus && !valid) return setError("Jumlah dan harga beli harus lebih dari 0.");
+    if (!stokCukup)
+      return setError("Stok saat ini tidak cukup — sebagian barang restock ini sudah terjual.");
+
+    const fd = new FormData();
+    fd.set("restockId", r.id);
+    if (!hapus) {
+      fd.set("qty", String(qtyNum));
+      fd.set("hargaBeli", String(hargaBeliNum));
+      fd.set("tanggal", tanggal);
+    }
+    if (perluSumber) {
+      const res = resolveSumber(totalUang, sumber);
+      if (res.error) return setError(res.error);
+      appendSumber(fd, totalUang, sumber);
+    }
+    startTransition(async () => {
+      const res = await (hapus ? deleteRestock(fd) : updateRestock(fd));
+      if (res.ok) {
+        toast(hapus ? "Restock dihapus." : "Restock diperbarui.");
+        onDone();
+      } else setError(res.error);
+    });
+  }
+
+  return (
+    <Modal open onClose={onClose} title={hapus ? "Hapus restock" : `Edit restock — ${produk.nama}`}>
+      <div className="space-y-3">
+        <div className="flex justify-between rounded-[14px] bg-panel-strong px-3 py-2 text-sm text-glass-ink">
+          <span>Stok saat ini {produk.stok}</span>
+          <span>HPP saat ini {formatRupiah(produk.hargaModal)}</span>
+        </div>
+
+        {hapus ? (
+          <>
+            <p className="text-sm text-glass-ink">
+              Hapus restock +{r.qty} · {formatRupiah(r.hargaBeli)} ({r.tanggalLabel})? Stok berkurang{" "}
+              {r.qty}
+              {stokCukup && <> menjadi {stokSisa}</>} dan HPP dihitung ulang tanpa batch ini.
+            </p>
+            {!stokCukup && (
+              <p className="text-sm text-glass-danger">
+                Stok saat ini ({produk.stok}) lebih sedikit dari {r.qty}: sebagian barang sudah
+                terjual, jadi restock ini tidak bisa dihapus.
+              </p>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <Label className="text-xs">Tanggal</Label>
+                <Input
+                  type="date"
+                  className="h-10"
+                  value={tanggal}
+                  onChange={(e) => setTanggal(e.target.value)}
+                />
+              </div>
+              <div>
+                <Label className="text-xs">Jumlah masuk</Label>
+                <Input
+                  className="h-10"
+                  inputMode="numeric"
+                  value={qty}
+                  onChange={(e) => setQty(e.target.value.replace(/[^0-9]/g, ""))}
+                />
+              </div>
+            </div>
+            <div>
+              <Label className="text-xs">Harga beli per unit</Label>
+              <Input
+                className="h-10"
+                inputMode="numeric"
+                value={hargaBeli}
+                onChange={(e) => setHargaBeli(e.target.value.replace(/[^0-9]/g, ""))}
+              />
+            </div>
+            {preview && (qtyNum !== r.qty || hargaBeliNum !== r.hargaBeli) && (
+              <div className="flex justify-between rounded-[14px] bg-glass-accent/10 px-3 py-2 text-sm text-glass-accent">
+                <span>Stok baru {preview.stok}</span>
+                <span>HPP baru {formatRupiah(preview.hargaModal)}</span>
+              </div>
+            )}
+            {!stokCukup && (
+              <p className="text-sm text-glass-danger">
+                Stok saat ini ({produk.stok}) lebih sedikit dari restock ini ({r.qty}): sebagian
+                barang sudah terjual, jadi restock ini tidak bisa diubah.
+              </p>
+            )}
+          </>
+        )}
+
+        {perluSumber && (
+          <SumberDana
+            total={totalUang}
+            value={sumber}
+            onChange={setSumber}
+            label={hapus || selisih > 0 ? "Uang kembali ke" : "Tambahan dibayar dari"}
+            tanpaLabel={hapus || selisih > 0 ? "Tidak ada pengembalian" : "Tidak ada uang keluar"}
+          />
+        )}
+
+        {error && <p className="text-sm text-glass-danger">{error}</p>}
+
+        <div className="flex gap-2">
+          {hapus ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                className="flex-1"
+                disabled={pending}
+                onClick={() => {
+                  setHapus(false);
+                  setError(undefined);
+                }}
+              >
+                Batal
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                className="flex-1"
+                disabled={pending || !stokCukup}
+                onClick={submit}
+              >
+                {pending ? "Menghapus…" : "Ya, hapus"}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="danger"
+                className="flex-1"
+                disabled={pending}
+                onClick={() => {
+                  setHapus(true);
+                  setSumber(SUMBER_KOSONG);
+                  setError(undefined);
+                }}
+              >
+                Hapus
+              </Button>
+              <Button
+                type="button"
+                className="flex-1"
+                disabled={pending || !stokCukup}
+                onClick={submit}
+              >
+                {pending ? "Menyimpan…" : "Simpan"}
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
     </Modal>
   );
 }

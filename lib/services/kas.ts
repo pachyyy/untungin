@@ -268,6 +268,25 @@ export async function kasRestock(
   );
 }
 
+/** Money side of editing or deleting a restock. `selisih` is what the owner
+ * gets back (positive: a refund, written as modal coming in) or pays extra
+ * (negative: written like a purchase). The original restock's rows aren't
+ * linked to the Restock record, so this is always a new, dated correction
+ * row, never an edit of the old one — the ledger stays append-only. `pembagian`
+ * is the pocket(s) the money moves through, chosen by the owner. */
+export async function kasRestockKoreksi(
+  tx: Tx,
+  r: { selisih: number; pembagian?: Pembagian; catatan: string }
+): Promise<void> {
+  if (r.selisih === 0 || !(await isAktif(tx))) return;
+  if (r.selisih > 0) {
+    const rows = barisBeli(r.selisih, r.pembagian, "restock_refund", r.catatan);
+    await tulis(tx, rows.map((row) => ({ ...row, jumlah: -row.jumlah })));
+  } else {
+    await tulis(tx, barisBeli(-r.selisih, r.pembagian, "restock", r.catatan));
+  }
+}
+
 export async function kasProdukBaru(
   tx: Tx,
   r: { nama: string; stok: number; hargaModal: number; pembagian?: Pembagian }
